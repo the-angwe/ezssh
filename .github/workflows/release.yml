@@ -121,6 +121,24 @@ jobs:
           Copy-Item 'C:\Program Files\VcXsrv\*' 'target\vcxsrv\' -Recurse -Force
           Write-Host "Staged VcXsrv: $((Get-ChildItem 'target\vcxsrv' -Recurse | Measure-Object -Sum Length).Sum) bytes"
 
+      # cargo-packager 0.11.8 downloads its AppImage tools with mode 0764,
+      # so the AppDir's AppRun is not executable by group / others and
+      # appimagetool (continuous builds since 2026-11) refuses to package
+      # it. cargo-packager skips tools already in its cache: put AppRun
+      # there first, mode 0755.
+      - name: Pre-fetch AppRun (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          DIR="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$DIR"
+          curl -fsSL --retry 3 -o "$DIR/AppRun-$ARCH" \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$ARCH"
+          chmod 0755 "$DIR/AppRun-$ARCH"
+          ls -l "$DIR"
+
       # before-packaging-command builds target/dist/ezssh (profile dist).
       - name: Package
         shell: bash
