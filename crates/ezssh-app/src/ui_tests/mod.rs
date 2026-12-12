@@ -866,6 +866,125 @@ fn alt_digit_picks_tabs() {
     );
 }
 
+/// Tab cards in the strip, left to right.
+fn strip_tabs(h: &Harness<'static, App>) -> Vec<egui::Rect> {
+    let mut rects: Vec<egui::Rect> = h.query_all_by_role(Role::Tab).map(|n| n.rect()).collect();
+    rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    rects
+}
+
+/// The wheel over the tab strip steps through the tabs (no wrap); a
+/// dragged card follows the pointer, the others make room, and the drop
+/// reorders; Escape puts it back.
+#[test]
+fn tab_strip_wheel_and_drag() {
+    let mut env = start();
+    unlock_fresh(&mut env);
+    let h = &mut env.h;
+    let tabs: Vec<u64> = (0..3)
+        .map(|_| {
+            h.state_mut().tabs.sidebar_collapsed = false;
+            h.run_steps(2);
+            open_local(h)
+        })
+        .collect();
+    let ids = |h: &Harness<'static, App>| -> Vec<u64> {
+        h.state().tabs.tabs.iter().map(|t| t.id).collect()
+    };
+    assert_eq!(ids(h), tabs);
+    let cards = strip_tabs(h);
+    assert_eq!(cards.len(), 3);
+    let notch = |h: &mut Harness<'static, App>, y: f32| {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(2);
+    };
+
+    // Wheel up: previous tab, down: next, no wrap at either end.
+    h.event(Event::PointerMoved(cards[1].center()));
+    h.run_steps(2);
+    notch(h, 1.0);
+    assert_eq!(h.state().tabs.active, Some(tabs[1]), "wheel up = previous");
+    notch(h, 1.0);
+    assert_eq!(h.state().tabs.active, Some(tabs[0]));
+    notch(h, 1.0);
+    assert_eq!(h.state().tabs.active, Some(tabs[0]), "no wrap at the start");
+    notch(h, -1.0);
+    notch(h, -1.0);
+    notch(h, -1.0);
+    assert_eq!(h.state().tabs.active, Some(tabs[2]), "no wrap at the end");
+    // Outside the strip the wheel does not switch tabs.
+    h.event(Event::PointerMoved(egui::pos2(640.0, 500.0)));
+    h.run_steps(2);
+    notch(h, 1.0);
+    assert_eq!(h.state().tabs.active, Some(tabs[2]));
+
+    // Drag the first card halfway over the second: the second slides left
+    // and the dragged card sits under the pointer.
+    let from = cards[0].center();
+    let mid = from + vec2(cards[0].width() * 0.75, 0.0);
+    h.event(Event::PointerMoved(from));
+    h.event(Event::PointerButton {
+        pos: from,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    for i in 1..=10 {
+        h.event(Event::PointerMoved(from + (mid - from) * (i as f32 / 10.0)));
+        h.step();
+    }
+    h.run_steps(30);
+    assert_eq!(
+        h.state().tabs.active,
+        Some(tabs[0]),
+        "a dragged tab comes to the front"
+    );
+    let now = strip_tabs(h);
+    assert!(
+        (now[0].left() - cards[0].left()).abs() < 2.0,
+        "the second card took the first slot: {now:?}"
+    );
+    assert!(
+        (now[1].center().x - mid.x).abs() < 2.0,
+        "the dragged card follows the pointer: {now:?} vs {mid:?}"
+    );
+    shot(h, "tab-drag");
+    // Escape cancels: the order stays and the cards ease back.
+    h.key_press(egui::Key::Escape);
+    h.event(Event::PointerButton {
+        pos: mid,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(30);
+    assert_eq!(ids(h), tabs, "Escape cancels the move");
+    let back = strip_tabs(h);
+    for (a, b) in back.iter().zip(&cards) {
+        assert!((a.left() - b.left()).abs() < 1.0, "{back:?} vs {cards:?}");
+    }
+
+    // Drag the first card past the last: it lands at the end.
+    drag(h, cards[0].center(), cards[2].center() + vec2(20.0, 0.0));
+    h.run_steps(30);
+    assert_eq!(ids(h), vec![tabs[1], tabs[2], tabs[0]]);
+    let after = strip_tabs(h);
+    for (a, b) in after.iter().zip(&cards) {
+        assert!((a.left() - b.left()).abs() < 1.0, "{after:?} vs {cards:?}");
+    }
+    // And back to the front.
+    drag(h, after[2].center(), after[0].center() - vec2(40.0, 0.0));
+    h.run_steps(30);
+    assert_eq!(ids(h), tabs);
+}
+
 /// macOS chords (`Modifiers::MAC_CMD`, which egui reports only there):
 /// ⌘N / ⌘, open dialogs, ⇧⌘[ / ⇧⌘] / ⌘1 pick tabs, ⌘W closes one.
 #[test]

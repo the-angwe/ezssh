@@ -1,7 +1,15 @@
 //! The tab strip: rounded tab cards that merge into the terminal, the
 //! active tab's pane toggles and the Layout menu.
+//!
+//! The mouse wheel over the tabs steps through them; a dragged tab card
+//! follows the pointer and the others slide aside to show where it lands.
 
-use egui::{CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use std::collections::HashMap;
+
+use egui::{
+    CornerRadius, CursorIcon, Id, MouseWheelSource, MouseWheelUnit, Pos2, Rect, Sense, Stroke, Ui,
+    vec2,
+};
 
 use crate::app::App;
 use crate::icons::Icon;
@@ -18,19 +26,34 @@ const TAB_MAX_W: f32 = 200.0;
 const TAB_H: f32 = 30.0;
 const TAB_GAP: f32 = 2.0;
 const CHEVRON_W: f32 = 24.0;
-/// A drag released further than this above / below the strip is a no-op.
-const STRIP_Y_TOLERANCE: f32 = 24.0;
 const AUTOSCROLL_EDGE: f32 = 28.0;
 const AUTOSCROLL_SPEED: f32 = 10.0;
+/// Trackpad travel (points) that steps one tab.
+const WHEEL_POINTS_PER_TAB: f32 = 50.0;
+/// Time constant (s) of a tab card sliding to its slot.
+const SLIDE_TAU: f32 = 0.05;
+
+/// A tab card being dragged.
+struct Drag {
+    id: TabId,
+    /// Pointer x minus the card's left edge when the drag began.
+    grab: f32,
+    /// The card's left edge last frame (screen x), kept while the pointer
+    /// is outside the window.
+    left: f32,
+}
 
 #[derive(Default)]
 pub struct StripState {
     scroll: f32,
     /// Scroll the active tab into view on the next frame.
     pub reveal_active: bool,
-    drag: Option<TabId>,
-    /// (index, right side) of the insertion indicator.
-    drop: Option<(usize, bool)>,
+    drag: Option<Drag>,
+    /// How far (px) each card is drawn from its slot: the others make room
+    /// for a dragged card, and every card eases back to its slot.
+    slide: HashMap<TabId, f32>,
+    /// Wheel travel not yet turned into a tab step (notches).
+    wheel: f32,
     /// The Layout ▾ menu while open.
     layout_menu: Option<Menu<ViewMode>>,
 }
@@ -48,19 +71,97 @@ pub fn fit_widths(natural: &[f32], avail: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Drop target for pointer x among tab rects (index, right side).
-pub fn drop_target(xs: &[(f32, f32)], x: f32) -> Option<(usize, bool)> {
-    let first = xs.first()?;
-    let last = xs.last()?;
-    if x < first.0 {
-        return Some((0, false));
+/// The slot a dragged card takes: its index among the other cards
+/// (`others` = their widths in order), the one whose left edge is nearest
+/// to the card's left edge `left` (strip content coordinates).
+pub fn drag_slot(others: &[f32], left: f32) -> usize {
+    let mut edge = 0.0;
+    for (k, w) in others.iter().enumerate() {
+        // Between slot k (edge) and slot k + 1 (edge + w).
+        if left < edge + w / 2.0 {
+            return k;
+        }
+        edge += w;
     }
-    if x >= last.1 {
-        return Some((xs.len() - 1, true));
+    others.len()
+}
+
+/// How far card `i` moves while card `src` is dragged to `slot`:
+/// `lefts` / `widths` are the cards' slots in the current order.
+pub fn make_room(lefts: &[f32], widths: &[f32], src: usize, slot: usize, i: usize) -> f32 {
+    if i == src {
+        return 0.0;
     }
-    xs.iter()
-        .position(|(l, r)| x >= *l && x < *r)
-        .map(|i| (i, x >= (xs[i].0 + xs[i].1) / 2.0))
+    // Its index among the other cards, and its left edge without `src`.
+    let (k, packed) = if i < src {
+        (i, lefts[i])
+    } else {
+        (i - 1, lefts[i] - widths[src])
+    };
+    let landed = if k >= slot {
+        packed + widths[src]
+    } else {
+        packed
+    };
+    landed - lefts[i]
+}
+
+/// Tab steps from this frame's wheel events: negative = towards the first
+/// tab (wheel up), positive = towards the last. `acc` keeps the travel
+/// below one step across frames. Shift (horizontal scroll), Ctrl / Cmd
+/// (zoom) and trackpad momentum are left alone.
+pub fn wheel_steps(acc: &mut f32, events: &[egui::Event]) -> i32 {
+    let mut steps = 0;
+    for e in events {
+        let egui::Event::MouseWheel {
+            unit,
+            delta,
+            source,
+            modifiers,
+            ..
+        } = e
+        else {
+            continue;
+        };
+        if modifiers.shift
+            || modifiers.ctrl
+            || modifiers.command
+            || *source == MouseWheelSource::Momentum
+            || delta.y == 0.0
+        {
+            continue;
+        }
+        let notches = match unit {
+            MouseWheelUnit::Point => delta.y / WHEEL_POINTS_PER_TAB,
+            MouseWheelUnit::Line => delta.y,
+            MouseWheelUnit::Page => delta.y.signum(),
+        };
+        // Turning the wheel the other way drops the leftover.
+        if *acc != 0.0 && notches.signum() != acc.signum() {
+            *acc = 0.0;
+        }
+        *acc += notches;
+        // Positive y moves the content down: the wheel turned up.
+        while *acc >= 1.0 {
+            *acc -= 1.0;
+            steps -= 1;
+        }
+        while *acc <= -1.0 {
+            *acc += 1.0;
+            steps += 1;
+        }
+    }
+    steps
+}
+
+/// `cur` eased towards `target` over `dt` seconds; snaps when close.
+fn ease(cur: f32, target: f32, dt: f32) -> f32 {
+    let next = target + (cur - target) * (-dt / SLIDE_TAU).exp();
+    if (next - target).abs() < 0.5 {
+        target
+    } else {
+        next
+    }
 }
 
 const MODE_ICONS: [(ViewMode, Icon); 6] = [
@@ -216,7 +317,9 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
 
     // Keep the active tab visible.
     let st = &mut app.strip;
+    // Not while a card is dragged: the strip would move under it.
     if std::mem::take(&mut st.reveal_active)
+        && st.drag.is_none()
         && let Some(i) = app.tabs.active.and_then(|a| app.tabs.index_of(a))
     {
         let left: f32 = widths[..i].iter().sum();
@@ -227,17 +330,29 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
             st.scroll = right - inner.width();
         }
     }
-    // Wheel over the strip scrolls it horizontally.
-    let strip_resp = ui.interact(area, Id::unique("tab-strip"), Sense::hover());
-    if strip_resp.hovered() {
-        let d = ui.ctx().input(|i| {
-            if i.smooth_scroll_delta.x != 0.0 {
-                i.smooth_scroll_delta.x
-            } else {
-                i.smooth_scroll_delta.y
-            }
+    // The wheel over the strip steps through the tabs; sideways travel
+    // (trackpad, Shift + wheel) scrolls the strip.
+    let mut activate = None;
+    if st.drag.is_none() && ui.rect_contains_pointer(area) {
+        let (dx, steps) = ui.ctx().input(|i| {
+            (
+                i.smooth_scroll_delta.x,
+                wheel_steps(&mut st.wheel, &i.events),
+            )
         });
-        st.scroll -= d;
+        st.scroll -= dx;
+        let n = app.tabs.tabs.len();
+        if steps != 0
+            && let Some(cur) = app.tabs.active.and_then(|a| app.tabs.index_of(a))
+        {
+            let next = (cur as i64 + i64::from(steps)).clamp(0, n as i64 - 1) as usize;
+            tracing::debug!(steps, cur, next, "tabstrip: wheel steps tabs");
+            if next != cur {
+                activate = Some(app.tabs.tabs[next].id);
+            }
+        }
+    } else {
+        st.wheel = 0.0;
     }
     st.scroll = st.scroll.clamp(0.0, max_scroll);
 
@@ -293,34 +408,128 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
         }
     }
 
-    // Tabs.
+    // Slots of the cards in strip content coordinates.
+    let lefts: Vec<f32> = widths
+        .iter()
+        .scan(0.0, |x, w| {
+            let l = *x;
+            *x += w;
+            Some(l)
+        })
+        .collect();
+    let (pos, down, escape, dt) = ui.ctx().input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.pointer.primary_down(),
+            i.key_pressed(egui::Key::Escape),
+            i.stable_dt.min(0.1),
+        )
+    });
+
+    // A card being dragged: (index, left edge on screen, slot it takes).
+    let mut dragged: Option<(usize, f32, usize)> = None;
+    if let Some(d) = &mut st.drag {
+        match app.tabs.index_of(d.id) {
+            None => {
+                tracing::debug!(tab = ?d.id, "tabstrip: dragged tab went away");
+                st.drag = None;
+            }
+            Some(src) => {
+                // Near either end the strip scrolls under the pointer.
+                if let Some(p) = pos
+                    && down
+                {
+                    let v = if p.x < inner.left() + AUTOSCROLL_EDGE {
+                        -AUTOSCROLL_SPEED
+                    } else if p.x > inner.right() - AUTOSCROLL_EDGE {
+                        AUTOSCROLL_SPEED
+                    } else {
+                        0.0
+                    };
+                    if v != 0.0 {
+                        st.scroll = (st.scroll + v).clamp(0.0, max_scroll);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                let origin = inner.left() - st.scroll;
+                // The card follows the pointer along the strip and stays
+                // inside its visible part.
+                let lo = inner.left().max(origin);
+                let hi = (inner.right().min(origin + content_w) - widths[src]).max(lo);
+                let left = pos.map_or(d.left, |p| p.x - d.grab).clamp(lo, hi);
+                d.left = left;
+                let others: Vec<f32> = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != src)
+                    .map(|(_, w)| *w)
+                    .collect();
+                dragged = Some((src, left, drag_slot(&others, left - origin)));
+            }
+        }
+    }
+    let origin = inner.left() - st.scroll;
+
+    // Where each card is drawn: its slot, plus the slide towards the room
+    // it makes for a dragged card (or back to its slot).
+    let mut shown = Vec::with_capacity(widths.len());
+    for (i, tab) in app.tabs.tabs.iter().enumerate() {
+        let off = match dragged {
+            Some((src, left, _)) if src == i => left - origin - lefts[i],
+            _ => {
+                let target = dragged.map_or(0.0, |(src, _, slot)| {
+                    make_room(&lefts, &widths, src, slot, i)
+                });
+                let cur = st.slide.get(&tab.id).copied().unwrap_or(0.0);
+                ease(cur, target, dt)
+            }
+        };
+        let settled = match dragged {
+            Some((src, _, slot)) if src != i => off == make_room(&lefts, &widths, src, slot, i),
+            Some(_) => true,
+            None => off == 0.0,
+        };
+        if !settled {
+            ui.ctx().request_repaint();
+        }
+        if off == 0.0 {
+            st.slide.remove(&tab.id);
+        } else {
+            st.slide.insert(tab.id, off);
+        }
+        shown.push(origin + lefts[i] + off);
+    }
+
+    let tabs = &app.tabs;
+    st.slide.retain(|id, _| tabs.index_of(*id).is_some());
+
+    // Tabs; a dragged card last, on top of the others.
     let painter_clip = ui.clip_rect().intersect(inner);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     child.set_clip_rect(painter_clip);
-    let mut x = inner.left() - st.scroll;
-    let mut spans = Vec::with_capacity(widths.len());
-    let mut activate = None;
     let mut close = None;
     let mut menu = None;
-    let dragging = st.drag;
+    let src = dragged.map(|(src, _, _)| src);
     let top_round = CornerRadius {
         nw: radius::LG as u8,
         ne: radius::LG as u8,
         sw: 0,
         se: 0,
     };
-    for (i, tab) in app.tabs.tabs.iter().enumerate() {
-        let slot = Rect::from_min_size(Pos2::new(x, inner.top()), vec2(widths[i], inner.height()));
-        spans.push((slot.left(), slot.right()));
-        x += widths[i];
+    let order = (0..app.tabs.tabs.len())
+        .filter(|i| Some(*i) != src)
+        .chain(src);
+    for i in order {
+        let tab = &app.tabs.tabs[i];
+        let is_dragged = Some(i) == src;
         let r = Rect::from_min_max(
-            Pos2::new(slot.left() + TAB_GAP / 2.0, slot.bottom() - TAB_H),
-            Pos2::new(slot.right() - TAB_GAP / 2.0, slot.bottom()),
+            Pos2::new(shown[i] + TAB_GAP / 2.0, inner.bottom() - TAB_H),
+            Pos2::new(shown[i] + widths[i] - TAB_GAP / 2.0, inner.bottom()),
         );
         let resp = child.interact(r, Id::unique(("tab", tab.id)), Sense::click_and_drag());
         let on = app.tabs.active == Some(tab.id);
         widgets::a11y_selected(&resp, egui::Role::Tab, on, &labels[i]);
-        let hovered = resp.hovered();
+        let hovered = resp.hovered() || is_dragged;
         if on {
             child.painter().rect_filled(r, top_round, t.bg);
             // The card's sides: hairlines up to the strip's bottom.
@@ -339,7 +548,6 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
         } else if hovered {
             child.painter().rect_filled(r, top_round, t.surface2);
         }
-        let fade = if dragging == Some(tab.id) { 0.5 } else { 1.0 };
         let mut cx = r.left() + 12.0;
         let cy = r.center().y;
         if let Some(c) = tab
@@ -359,7 +567,7 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
                     sw: 0,
                     se: 0,
                 },
-                alpha(c, fade),
+                c,
             );
         }
         widgets::status_dot(&child, Pos2::new(cx + 3.0, cy), tab.status, 11.0);
@@ -376,25 +584,24 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
         if b.on_hover_text("Close tab").clicked() {
             close = Some(tab.id);
         }
-        let text_color = alpha(if on || hovered { t.fg } else { t.fg2 }, fade);
+        let text_color = if on || hovered { t.fg } else { t.fg2 };
         let name_rect = Rect::from_min_max(
             Pos2::new(cx, r.top()),
             Pos2::new(close_r.left() - 6.0, r.bottom()),
         );
         widgets::paint_text(&child, name_rect, &labels[i], font(size::BASE), text_color);
-        let resp = resp
-            .on_hover_ui(|ui| {
+        let resp = if st.drag.is_some() {
+            resp
+        } else {
+            resp.on_hover_ui(|ui| {
                 let mut tip = format!("{} ({})", tab.summary(), tab.status.label());
                 if let Some(m) = &tab.message {
                     tip = format!("{tip}\n{m}");
                 }
                 ui.label(tip);
             })
-            .on_hover_cursor(if dragging.is_some() {
-                CursorIcon::Grabbing
-            } else {
-                CursorIcon::PointingHand
-            });
+            .on_hover_cursor(CursorIcon::PointingHand)
+        };
         if resp.clicked() {
             activate = Some(tab.id);
         }
@@ -407,8 +614,20 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
                 resp.interact_pointer_pos().unwrap_or(r.left_bottom()),
             ));
         }
-        if resp.drag_started() {
-            st.drag = Some(tab.id);
+        if resp.drag_started() && st.drag.is_none() {
+            // Like a browser: the pressed tab comes to the front.
+            let press = ui
+                .ctx()
+                .input(|i| i.pointer.press_origin())
+                .or(pos)
+                .map_or(0.0, |p| p.x);
+            tracing::debug!(tab = ?tab.id, from = i, "tabstrip: drag started");
+            st.drag = Some(Drag {
+                id: tab.id,
+                grab: press - r.left() + TAB_GAP / 2.0,
+                left: shown[i],
+            });
+            activate = Some(tab.id);
         }
     }
     // The bottom hairline, interrupted under the active card.
@@ -425,62 +644,42 @@ pub fn show(app: &mut App, ui: &mut Ui, strip: Rect) {
                 .hline(strip.x_range(), y, Stroke::new(1.0, t.border));
         }
     }
-    // Insertion indicator.
-    if let Some((i, right)) = st.drop
-        && let Some((l, r)) = spans.get(i)
-    {
-        let x = if right { *r - 2.0 } else { *l };
-        child.painter().rect_filled(
-            Rect::from_min_size(Pos2::new(x, inner.bottom() - TAB_H), vec2(2.0, TAB_H)),
-            1.0,
-            t.accent,
-        );
-    }
 
-    // Drag reorder.
-    if let Some(src) = st.drag {
-        let (pos, down, escape) = ui.ctx().input(|i| {
-            (
-                i.pointer.latest_pos(),
-                i.pointer.primary_down(),
-                i.key_pressed(egui::Key::Escape),
-            )
-        });
-        let target = pos.and_then(|p| {
-            if p.y < area.top() - STRIP_Y_TOLERANCE || p.y > area.bottom() + STRIP_Y_TOLERANCE {
-                return None;
-            }
-            drop_target(&spans, p.x.clamp(inner.left(), inner.right() - 1.0))
-        });
-        let src_index = app.tabs.index_of(src);
-        // Dropping onto the source tab is a no-op; no indicator there.
-        st.drop = target.filter(|(i, _)| Some(*i) != src_index);
-        if let Some(p) = pos
-            && down
-        {
-            let d = if p.x < inner.left() + AUTOSCROLL_EDGE {
-                -AUTOSCROLL_SPEED
-            } else if p.x > inner.right() - AUTOSCROLL_EDGE {
-                AUTOSCROLL_SPEED
-            } else {
-                0.0
-            };
-            if d != 0.0 {
-                st.scroll = (st.scroll + d).clamp(0.0, max_scroll);
-                ui.ctx().request_repaint();
-            }
-        }
+    // Drop or cancel. The cards keep where they are drawn and ease into
+    // their slots of the new (or the old) order.
+    if st.drag.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
+    if let Some((src, left, slot)) = dragged {
         if escape {
+            tracing::debug!(from = src, "tabstrip: drag cancelled");
             st.drag = None;
-            st.drop = None;
         } else if !down {
             st.drag = None;
-            let drop = st.drop.take();
-            if let (Some(from), Some((i, right))) = (src_index, drop) {
-                let to = if right { i + 1 } else { i };
-                tracing::debug!(from, to, "tabstrip: reorder");
-                app.tabs.reorder(from, to);
+            if slot != src {
+                let src_id = app.tabs.tabs[src].id;
+                for (i, tab) in app.tabs.tabs.iter().enumerate() {
+                    if i == src {
+                        continue;
+                    }
+                    let moved = make_room(&lefts, &widths, src, slot, i);
+                    let off = st.slide.get(&tab.id).copied().unwrap_or(0.0) - moved;
+                    st.slide.insert(tab.id, off);
+                }
+                // Its new slot: the other cards' widths before it.
+                let others_before: f32 = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != src)
+                    .take(slot)
+                    .map(|(_, w)| *w)
+                    .sum();
+                st.slide.insert(src_id, left - origin - others_before);
+                let to = if slot > src { slot + 1 } else { slot };
+                tracing::debug!(from = src, to, slot, "tabstrip: reorder");
+                app.tabs.reorder(src, to);
             }
+            ui.ctx().request_repaint();
         }
     }
 
@@ -541,13 +740,119 @@ mod tests {
     }
 
     #[test]
-    fn drop_targets() {
-        let xs = [(0.0, 100.0), (100.0, 200.0)];
-        assert_eq!(drop_target(&xs, -5.0), Some((0, false)));
-        assert_eq!(drop_target(&xs, 20.0), Some((0, false)));
-        assert_eq!(drop_target(&xs, 60.0), Some((0, true)));
-        assert_eq!(drop_target(&xs, 120.0), Some((1, false)));
-        assert_eq!(drop_target(&xs, 250.0), Some((1, true)));
-        assert_eq!(drop_target(&[], 5.0), None);
+    fn drag_slot_is_the_nearest_left_edge() {
+        let others = [100.0, 100.0];
+        assert_eq!(drag_slot(&others, -20.0), 0);
+        assert_eq!(drag_slot(&others, 49.0), 0);
+        assert_eq!(drag_slot(&others, 51.0), 1);
+        assert_eq!(drag_slot(&others, 149.0), 1);
+        assert_eq!(drag_slot(&others, 151.0), 2);
+        assert_eq!(drag_slot(&others, 900.0), 2);
+        assert_eq!(drag_slot(&[], 10.0), 0);
+        // Uneven widths: halfway across the neighbour.
+        assert_eq!(drag_slot(&[200.0, 120.0], 99.0), 0);
+        assert_eq!(drag_slot(&[200.0, 120.0], 101.0), 1);
+    }
+
+    #[test]
+    fn others_make_room_for_the_dragged_card() {
+        let widths = [100.0, 150.0, 120.0, 130.0];
+        let lefts = [0.0, 100.0, 250.0, 370.0];
+        // Card 0 to slot 2: cards 1 and 2 move left by its width.
+        let moved: Vec<f32> = (0..4)
+            .map(|i| make_room(&lefts, &widths, 0, 2, i))
+            .collect();
+        assert_eq!(moved, vec![0.0, -100.0, -100.0, 0.0]);
+        // Card 3 to slot 1: cards 1 and 2 move right by its width.
+        let moved: Vec<f32> = (0..4)
+            .map(|i| make_room(&lefts, &widths, 3, 1, i))
+            .collect();
+        assert_eq!(moved, vec![0.0, 130.0, 130.0, 0.0]);
+        // Its own slot: nobody moves.
+        assert!((0..4).all(|i| make_room(&lefts, &widths, 2, 2, i) == 0.0));
+    }
+
+    fn wheel(unit: MouseWheelUnit, y: f32, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn wheel_notches_step_tabs() {
+        let none = egui::Modifiers::NONE;
+        let mut acc = 0.0;
+        // Wheel down (content moves up) = next tab; up = previous.
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Line, -1.0, none)]),
+            1
+        );
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Line, 1.0, none)]),
+            -1
+        );
+        assert_eq!(
+            wheel_steps(
+                &mut acc,
+                &[
+                    wheel(MouseWheelUnit::Line, -1.0, none),
+                    wheel(MouseWheelUnit::Line, -1.0, none)
+                ]
+            ),
+            2
+        );
+        // Trackpad points add up to a step.
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Point, -30.0, none)]),
+            0
+        );
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Point, -30.0, none)]),
+            1
+        );
+        // A turn the other way drops the leftover.
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Point, -30.0, none)]),
+            0
+        );
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Point, 30.0, none)]),
+            0
+        );
+        assert_eq!(
+            wheel_steps(&mut acc, &[wheel(MouseWheelUnit::Point, 30.0, none)]),
+            -1
+        );
+        // Shift scrolls sideways, Ctrl zooms: no step.
+        acc = 0.0;
+        assert_eq!(
+            wheel_steps(
+                &mut acc,
+                &[wheel(MouseWheelUnit::Line, -1.0, egui::Modifiers::SHIFT)]
+            ),
+            0
+        );
+        assert_eq!(
+            wheel_steps(
+                &mut acc,
+                &[wheel(MouseWheelUnit::Line, -1.0, egui::Modifiers::CTRL)]
+            ),
+            0
+        );
+        assert_eq!(acc, 0.0);
+    }
+
+    #[test]
+    fn ease_reaches_and_snaps_to_the_target() {
+        let mut x = 100.0;
+        for _ in 0..60 {
+            x = ease(x, 0.0, 1.0 / 60.0);
+        }
+        assert_eq!(x, 0.0);
+        assert!(ease(100.0, 0.0, 1.0 / 60.0) < 100.0);
     }
 }

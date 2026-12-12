@@ -63,8 +63,9 @@ to PNG.
    working shell; vim, htop, tmux, Claude Code.
 3. Window close (title-bar ✕, Alt+F4) with a connected tab asks first;
    Quit closes.
-4. Tab strip with 10+ tabs: shrinks to 180 px, then the chevrons and the
-   mouse wheel scroll it; drag reorder with the indicator line;
+4. Tab strip with 10+ tabs: shrinks to 180 px, then the chevrons and
+   sideways scrolling move it; the wheel steps through the tabs; a dragged
+   card follows the pointer while the others slide aside (Esc cancels);
    middle-click closes.
 5. Cascade: move and resize frames from all eight handles; double-click
    the title bar maximises; minimise / restore from the strip.

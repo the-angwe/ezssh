@@ -77,8 +77,10 @@ shells and the bundled X server do not apply.
   row. Resizable with a grab-strip on the right edge (180 – 520 px, persisted).
 - **Tab bar** with coloured status dots (pulse on connecting, green on
   connected, red on error), middle-click to close, per-tab SFTP toggle.
-  Tabs auto-size down to a readable floor, then the strip scrolls (mouse
-  wheel or edge chevrons) and keeps the active tab in view.
+  Tabs auto-size down to a readable floor, then the strip scrolls (edge
+  chevrons, sideways trackpad / Shift + wheel) and keeps the active tab in
+  view. The mouse wheel over the tabs steps through them; drag a tab card
+  to reorder (the others slide aside, Esc cancels).
 - **SFTP side-pane** docked on the active SSH or WSL tab — resizable with a
   grab-strip on its right edge (200 – 640 px, persisted), Name and Size
   columns resizable from the header (drag, double-click to reset, arrow
