@@ -229,7 +229,7 @@ pub const SPEC: &[Spec] = &[
     Spec {
         key: "updates.intervalDays",
         kind: Kind::Int {
-            default: 30,
+            default: 2,
             min: 1,
             max: 365,
         },
