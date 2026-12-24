@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "ezssh-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "ezssh-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "ezssh-release"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "ezssh-term"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "alacritty_terminal",
  "arboard",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "ezssh-testsrv"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "rand",
