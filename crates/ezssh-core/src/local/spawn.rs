@@ -263,6 +263,9 @@ fn build_local_command(program: &str, extra: &str) -> Result<CommandBuilder> {
 /// then find no `clear` capability and Ctrl+L merely reprints the prompt.
 /// A `TERM` inherited from whichever terminal launched ezssh (say
 /// `xterm-kitty`) would be just as wrong.
+///
+/// On macOS it also gets a UTF-8 `LANG` when ezssh has no locale of its
+/// own, see [`missing_lang`].
 #[cfg(unix)]
 fn build_local_command(program: &str, extra: &str) -> Result<CommandBuilder> {
     let shell = match program.trim() {
@@ -273,6 +276,18 @@ fn build_local_command(program: &str, extra: &str) -> Result<CommandBuilder> {
     c.arg("-i");
     c.env("TERM", LOCAL_TERM);
     c.env("COLORTERM", "truecolor");
+    #[cfg(target_os = "macos")]
+    if let Some(lang) = missing_lang(
+        |key| std::env::var_os(key),
+        sys_locale::get_locale().as_deref(),
+        |name| {
+            std::path::Path::new("/usr/share/locale")
+                .join(name)
+                .is_dir()
+        },
+    ) {
+        c.env("LANG", lang);
+    }
     let cwd = extra.trim();
     if !cwd.is_empty() {
         c.cwd(cwd);
@@ -284,6 +299,48 @@ fn build_local_command(program: &str, extra: &str) -> Result<CommandBuilder> {
 /// `TERM` for local shells; the same name the SSH client requests.
 #[cfg(unix)]
 const LOCAL_TERM: &str = "xterm-256color";
+
+/// The `LANG` a local shell needs because the ezssh process has no locale,
+/// or `None` when it has one (the user's choice, whatever it is).
+///
+/// macOS starts apps from Finder and the Dock without `LANG` / `LC_*`;
+/// Terminal.app sets `LANG` for its shells itself. Without it the shell
+/// and its programs run in the C locale, where every byte of a non-ASCII
+/// character is unprintable: `ls` shows `?` for each of them.
+///
+/// `preferred` is the user's first language as a BCP 47 tag (`de-CH`,
+/// `zh-Hans-CN`). Not every language / region pair is an `installed`
+/// locale (`en-CH`), and `en_US.UTF-8` always is. A bare `LC_CTYPE=UTF-8`
+/// would do locally, but `ssh` forwards it to Linux hosts, which do not
+/// know that name.
+#[cfg(any(target_os = "macos", test))]
+fn missing_lang(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    preferred: Option<&str>,
+    installed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    const FALLBACK: &str = "en_US.UTF-8";
+    // An empty value counts as unset (POSIX).
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(value) = env(key).filter(|v| !v.is_empty()) {
+            tracing::debug!(key, ?value, "local: locale inherited");
+            return None;
+        }
+    }
+    let wanted = preferred.and_then(|tag| {
+        let mut parts = tag.split(['-', '_']);
+        let language = parts.next()?;
+        // The region is the two-letter subtag; a script has four letters.
+        let region = parts.find(|p| p.len() == 2)?;
+        Some(format!("{language}_{}.UTF-8", region.to_ascii_uppercase()))
+    });
+    let lang = wanted
+        .clone()
+        .filter(|name| installed(name))
+        .unwrap_or_else(|| FALLBACK.to_string());
+    tracing::debug!(?preferred, ?wanted, %lang, "local: no locale inherited, setting LANG");
+    Some(lang)
+}
 
 #[cfg(not(any(unix, windows)))]
 fn build_local_command(_program: &str, _extra: &str) -> Result<CommandBuilder> {
@@ -329,5 +386,32 @@ mod tests {
         let c = build_local_command("/bin/sh", "").unwrap();
         assert_eq!(c.get_env("TERM").unwrap(), LOCAL_TERM);
         assert_eq!(c.get_env("COLORTERM").unwrap(), "truecolor");
+    }
+
+    #[test]
+    fn lang_is_set_only_when_no_locale_is_inherited() {
+        let installed = |name: &str| ["de_CH.UTF-8", "zh_CN.UTF-8", "en_US.UTF-8"].contains(&name);
+        let lang = |vars: &[(&str, &str)], preferred: Option<&str>| {
+            let env = |key: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            };
+            missing_lang(env, preferred, installed)
+        };
+        let some = |s: &str| Some(s.to_string());
+
+        assert_eq!(lang(&[], Some("de-CH")), some("de_CH.UTF-8"));
+        assert_eq!(lang(&[], Some("zh-Hans-CN")), some("zh_CN.UTF-8"));
+        // Not an installed pair, no region, no language at all.
+        assert_eq!(lang(&[], Some("en-CH")), some("en_US.UTF-8"));
+        assert_eq!(lang(&[], Some("ru")), some("en_US.UTF-8"));
+        assert_eq!(lang(&[], None), some("en_US.UTF-8"));
+        // Empty means unset.
+        assert_eq!(lang(&[("LANG", "")], Some("de-CH")), some("de_CH.UTF-8"));
+
+        for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            assert_eq!(lang(&[(key, "C")], Some("de-CH")), None, "{key}");
+        }
     }
 }

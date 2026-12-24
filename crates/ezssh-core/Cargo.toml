@@ -49,6 +49,10 @@ semver = "1"
 flate2 = "1"
 tar = "0.4"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The user's language, for the `LANG` of local shells (local/spawn.rs).
+sys-locale = "0.3"
+
 [dev-dependencies]
 tempfile = "3"
 ezssh-testsrv = { path = "../ezssh-testsrv" }
